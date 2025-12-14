@@ -82,7 +82,7 @@ if __name__=='__main__':
         print(f"{len(documents)} documents")
         if args.debug:
             documents = documents[:30]
-            doc_paths = doc_ids[:30]
+            doc_ids = doc_ids[:30]
         kwargs = {}
         if args.query_max_length>0:
             kwargs = {'query_max_length': args.query_max_length}

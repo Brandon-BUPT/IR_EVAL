@@ -1,1 +1,11 @@
 .idea/
+
+# 忽略Python编译缓存
+__pycache__/
+*.pyc
+*.pyo
+
+# 忽略缓存、日志、结果目录
+cache/
+logs/
+results/ 

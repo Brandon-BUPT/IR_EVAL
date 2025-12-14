@@ -17,7 +17,7 @@ from InstructorEmbedding import INSTRUCTOR
 
 from sentence_transformers import SentenceTransformer
 from sklearn.metrics.pairwise import cosine_similarity
-# from vertexai.language_models import TextEmbeddingInput, TextEmbeddingModel
+from vertexai.language_models import TextEmbeddingInput, TextEmbeddingModel
 from torchmetrics.functional.pairwise import pairwise_cosine_similarity
 
 def cut_text(text,tokenizer,threshold):
@@ -128,18 +128,18 @@ def get_scores(query_ids,doc_ids,scores,excluded_ids):
 
 
 @torch.no_grad()
-def retrieval_sf_qwen_e5(queries,query_ids,documents,doc_ids,task,model_id,instructions,cache_dir,excluded_ids,long_context,**kwargs):
+def retrieval_sf_qwen_e5(queries, query_ids, documents, doc_ids, task, model_id, instructions, cache_dir, excluded_ids, long_context, **kwargs):
     if model_id=='sf':
         tokenizer = AutoTokenizer.from_pretrained('salesforce/sfr-embedding-mistral')
-        model = AutoModel.from_pretrained('salesforce/sfr-embedding-mistral',device_map="auto").eval()
+        model = AutoModel.from_pretrained('salesforce/sfr-embedding-mistral', attn_implementation="flash_attention_2", torch_dtype=torch.float16, device_map="auto").eval()
         max_length = kwargs.get('doc_max_length',4096)
     elif model_id=='qwen':
         tokenizer = AutoTokenizer.from_pretrained('alibaba-nlp/gte-qwen1.5-7b-instruct', trust_remote_code=True)
-        model = AutoModel.from_pretrained('alibaba-nlp/gte-qwen1.5-7b-instruct', device_map="auto", trust_remote_code=True).eval()
+        model = AutoModel.from_pretrained('alibaba-nlp/gte-qwen1.5-7b-instruct', attn_implementation="flash_attention_2", torch_dtype=torch.float16, device_map="auto", trust_remote_code=True).eval()
         max_length = kwargs.get('doc_max_length',8192)
     elif model_id=='qwen2':
         tokenizer = AutoTokenizer.from_pretrained('alibaba-nlp/gte-qwen2-7b-instruct', trust_remote_code=True)
-        model = AutoModel.from_pretrained('alibaba-nlp/gte-qwen2-7b-instruct', device_map="auto", trust_remote_code=True).eval()
+        model = AutoModel.from_pretrained('alibaba-nlp/gte-qwen2-7b-instruct', attn_implementation="flash_attention_2", torch_dtype=torch.float16, device_map="auto", trust_remote_code=True).eval()
         max_length = kwargs.get('doc_max_length',8192)
     elif model_id=='e5':
         tokenizer = AutoTokenizer.from_pretrained('intfloat/e5-mistral-7b-instruct')
@@ -147,37 +147,64 @@ def retrieval_sf_qwen_e5(queries,query_ids,documents,doc_ids,task,model_id,instr
         max_length = kwargs.get('doc_max_length',4096)
     else:
         raise ValueError(f"The model {model_id} is not supported")
+    
+    if model_id in ['qwen', 'qwen2']:
+        model.config.use_cache = False
+        model.config.output_attentions = False
+        model.config.output_hidden_states = False
     model = model.eval()
+    
     queries = add_instruct_concatenate(texts=queries,task=task,instruction=instructions['query'])
-    batch_size = kwargs.get('encode_batch_size',1)
+    batch_size = kwargs.get('batch_size',1)
 
-    doc_emb = None
+    # --- 修复后的保存与加载逻辑 ---
+    doc_emb_np = None
     cache_path = os.path.join(cache_dir, 'doc_emb', model_id, task, f"long_{long_context}_{batch_size}.npy")
     os.makedirs(os.path.dirname(cache_path), exist_ok=True)
-    if os.path.isfile(cache_path):
-        # already exists so we can just load it
-        doc_emb = np.load(cache_path, allow_pickle=True)
     
-    for start_idx in trange(0,len(documents),batch_size):
-        assert doc_emb is None or doc_emb.shape[0] % batch_size == 0, f"{doc_emb % batch_size} reminder in doc_emb"
-        if doc_emb is not None and doc_emb.shape[0] // batch_size > start_idx:
-            continue
+    # 1. 读取已有缓存
+    if os.path.isfile(cache_path):
+        try:
+            doc_emb_np = np.load(cache_path, allow_pickle=True)
+        except Exception as e:
+            print(f"Error loading cache: {e}")
+            doc_emb_np = None
 
-        batch_dict = tokenizer(documents[start_idx:start_idx+batch_size], max_length=max_length, padding=True, truncation=True, return_tensors='pt').to(model.device)
-        outputs = model(**batch_dict)
-        embeddings = last_token_pool(outputs.last_hidden_state, batch_dict['attention_mask']).cpu()
-        # doc_emb[start_idx] = embeddings
-        doc_emb = embeddings if doc_emb is None else np.concatenate((doc_emb, np.array(embeddings)), axis=0)
-
-        # save the embeddings every 1000 iters, you can adjust this as needed
-        if (start_idx + 1) % 1000 == 0:
-            np.save(cache_path, doc_emb)
+    # 2. 确定起始位置
+    start_index = len(doc_emb_np) if doc_emb_np is not None else 0
+    
+    # 如果未处理完，则继续
+    if start_index < len(documents):
+        emb_buffer = []
+        # 计算大约多少个 batch 保存一次 (例如每 2048 个文档)
+        save_frequency = max(1, 2048 // batch_size)
         
-    np.save(cache_path, doc_emb)
+        for i in trange(start_index, len(documents), batch_size):
+            end_idx = min(i + batch_size, len(documents))
+            batch_docs = documents[i : end_idx]
 
-    doc_emb = torch.tensor(doc_emb)
+            batch_dict = tokenizer(batch_docs, max_length=max_length, padding=True, truncation=True, return_tensors='pt').to(model.device)
+            outputs = model(**batch_dict)
+            embeddings = last_token_pool(outputs.last_hidden_state, batch_dict['attention_mask']).cpu().float().numpy()
+            
+            emb_buffer.append(embeddings)
+
+            # 3. 批量保存 (Buffer 满或处理结束时)
+            if len(emb_buffer) >= save_frequency or end_idx == len(documents):
+                new_chunk = np.concatenate(emb_buffer, axis=0)
+                
+                if doc_emb_np is None:
+                    doc_emb_np = new_chunk
+                else:
+                    doc_emb_np = np.concatenate((doc_emb_np, new_chunk), axis=0)
+                
+                np.save(cache_path, doc_emb_np)
+                emb_buffer = [] # 清空 buffer
+
+    doc_emb = torch.tensor(doc_emb_np)
     print("doc_emb shape:",doc_emb.shape)
     doc_emb = F.normalize(doc_emb, p=2, dim=1)
+    
     query_emb = []
     for start_idx in trange(0, len(queries), batch_size):
         batch_dict = tokenizer(queries[start_idx:start_idx + batch_size], max_length=max_length, padding=True,
@@ -185,14 +212,16 @@ def retrieval_sf_qwen_e5(queries,query_ids,documents,doc_ids,task,model_id,instr
         outputs = model(**batch_dict)
         embeddings = last_token_pool(outputs.last_hidden_state, batch_dict['attention_mask']).cpu().tolist()
         query_emb += embeddings
+    
     query_emb = torch.tensor(query_emb)
     print("query_emb shape:", query_emb.shape)
     query_emb = F.normalize(query_emb, p=2, dim=1)
-    scores = (query_emb @ doc_emb.T) * 100
+    
+    scores = (query_emb.float() @ doc_emb.float().T) * 100
     scores = scores.tolist()
     return get_scores(query_ids=query_ids,doc_ids=doc_ids,scores=scores,excluded_ids=excluded_ids)
 
-
+ 
 def retrieval_bm25(queries,query_ids,documents,doc_ids,excluded_ids,long_context,**kwargs):
     from pyserini import analysis
     from gensim.corpora import Dictionary
